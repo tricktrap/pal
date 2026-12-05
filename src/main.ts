@@ -15,7 +15,8 @@ const { values } = parseArgs({
   options: {
     prompt: { type: 'string', short: 'p', default: 'Determine the language this project is written in' },
     verbose: { type: 'boolean', short: 'v', default: false },
-    acp: { type: 'boolean', short: 'a', default: false }
+    acp: { type: 'boolean', short: 'a', default: false },
+    model: { type: 'string', short: 'm', default: 'qwen/qwen4-35b-a3b' },
   }, allowPositionals: true
 });
 
@@ -54,8 +55,8 @@ if (values['acp']) {
   // without a deadline `submission.wait()` hangs forever. Raise for long
   // prompts, lower for fail-fast.
   const timeoutMs = Number(process.env.PROMPT_TIMEOUT_MS ?? 120_000);
-  // const modelId = "qwen/qwen3.8-27b";
-  const modelId = "thinkingmachines/inkling-2-mini";
+  const modelId = String(values['model']);
+  // const modelId = "thinkingmachines/inkling-2-mini";
   try {
     const root = await harness.root(context, {
       agent: {
