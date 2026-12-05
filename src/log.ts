@@ -26,10 +26,19 @@ function emit(level: Level, msg: string, fields?: Record<string, unknown>): void
   }
 }
 
-/** JSON-safe, single-line description of an unknown thrown value. */
+/** JSON-safe, single-line description of an unknown thrown value, including the cause chain. */
 export function describeError(err: unknown): string {
-  if (err instanceof Error && err.message) return `${err.name}: ${err.message}`;
-  return String(err);
+  const parts: string[] = [];
+  let cur: unknown = err;
+  // Walk the cause chain; the real root error usually hides behind wrappers
+  // like SessionFailed, which only carries a generic message.
+  while (cur instanceof Error) {
+    parts.push(cur.message ? `${cur.name}: ${cur.message}` : cur.name);
+    cur = cur.cause;
+    if (parts.length >= 10) { parts.push("...(cause chain truncated)"); break; }
+  }
+  if (cur !== undefined) parts.push(String(cur));
+  return parts.join(" <- caused by ");
 }
 
 export const log = {

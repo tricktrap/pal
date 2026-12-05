@@ -151,6 +151,7 @@ export class AcpAgent {
     }, PROMPT_TIMEOUT_MS);
 
     let cancelled = false;
+    let unansweredReason: string | undefined;
     try {
       const submission = await session.conversation.submit({
         type: "input",
@@ -175,6 +176,10 @@ export class AcpAgent {
         const answer = await session.conversation.commit((tx) => tx.entry(AssistantEntry, settled.answer), promptContext);
 
         await this.handleModelResponse(params.sessionId, cx, answer?.model?.[0]?.content);
+      } else if (settled.type === "input" && settled.status === "unanswered") {
+        // Plan item 4: never fake a successful turn. Thrown after the
+        // try/finally so the catch below doesn't double-wrap it.
+        unansweredReason = settled.reason;
       }
     } catch (err) {
       // Check the controller this prompt installed, not session.pendingPrompt:
@@ -195,6 +200,13 @@ export class AcpAgent {
       if (session.pendingPrompt === controller) {
         session.pendingPrompt = null;
       }
+    }
+
+    if (unansweredReason !== undefined) {
+      // v1 has no "error" stop reason, so an unanswered settlement is a JSON-RPC
+      // error rather than a silent, empty end_turn.
+      log.error("prompt unanswered", { method: "session/prompt", sessionId: params.sessionId, reason: unansweredReason });
+      throw acp.RequestError.internalError({ reason: unansweredReason }, `Prompt settled unanswered: ${unansweredReason}`);
     }
 
     const response: acp.PromptResponse = { stopReason: cancelled ? "cancelled" : "end_turn" };
@@ -256,13 +268,13 @@ export class AcpAgent {
           await this.handleText(sessionId, cx, block);
           break;
         case "image":
-          this.handleImage(sessionId, cx, block);
+          await this.handleImage(sessionId, cx, block);
           break;
         case "thinking":
           await this.handleThinking(sessionId, cx, block);
           break;
         case "toolCall":
-          this.handleToolCall(sessionId, cx, block);
+          await this.handleToolCall(sessionId, cx, block);
           break;
       }
     }
@@ -293,9 +305,17 @@ export class AcpAgent {
     });
   }
 
-  private handleImage(sessionId: string, _cx: acp.AgentContext, content: ImageContent): void {
-    // todo
-    log.warn("image block not implemented (dropped)", { sessionId, mimeType: content.mimeType });
+  private async handleImage(sessionId: string, cx: acp.AgentContext, content: ImageContent): Promise<void> {
+    // v1 carries images as image content on agent_message_chunk (plan item 4).
+    log.debug("image block forwarded", { sessionId, mimeType: content.mimeType, bytes: content.data.length });
+    await this.sendUpdate(cx, sessionId, {
+      sessionUpdate: "agent_message_chunk",
+      content: {
+        type: "image",
+        data: content.data,
+        mimeType: content.mimeType
+      }
+    });
   }
 
   private async handleThinking(sessionId: string, cx: acp.AgentContext, content: ThinkingContent): Promise<void> {
@@ -312,9 +332,21 @@ export class AcpAgent {
     });
   }
 
-  private handleToolCall(sessionId: string, _cx: acp.AgentContext, _content: ToolCall): void {
-    // todo
-    log.warn("tool call block not implemented (dropped)", { sessionId });
+  private async handleToolCall(sessionId: string, cx: acp.AgentContext, content: ToolCall): Promise<void> {
+    // v1 has first-class tool-call updates (plan item 4): forward the call so
+    // clients can render it instead of receiving nothing. Status is omitted —
+    // the settlement carries no tool result, so claiming one would be a guess.
+    if (content.argumentsError) {
+      log.warn("tool call arguments were not valid JSON", { sessionId, toolCallId: content.id, name: content.name, error: content.argumentsError });
+    }
+    log.debug("tool call forwarded", { sessionId, toolCallId: content.id, name: content.name });
+    await this.sendUpdate(cx, sessionId, {
+      sessionUpdate: "tool_call",
+      toolCallId: content.id,
+      title: content.name,
+      name: content.name,
+      rawInput: content.arguments
+    });
   }
 
   /** Send a session/update notification and log its size (stdout is the protocol channel). */
