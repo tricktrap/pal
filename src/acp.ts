@@ -1,12 +1,26 @@
 import * as acp from "@agentclientprotocol/sdk"
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
-import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, type Context, withAbortSignal } from "@earendil-works/chord/context";
 import type { ImageContent, TextContent, ThinkingContent, ToolCall } from "@earendil-works/pi-ai";
 import type { Conversation, Harness } from "@earendil-works/pi-durable";
 import { AssistantEntry } from "@earendil-works/pi-durable";
 
 import { Readable, Writable } from "node:stream";
 import { describeError, log } from "./log.js";
+import { withTimeout } from "./wait.js";
+
+/**
+ * Wall-clock deadline for one prompt (reliability plan item 2): a prompt that
+ * does not settle within this window is cancelled and reported as a clean
+ * `cancelled` stop. Override with the PROMPT_TIMEOUT_MS env var.
+ */
+const PROMPT_TIMEOUT_MS = Number(process.env.PROMPT_TIMEOUT_MS ?? 120_000);
+
+/**
+ * Deadline for `harness.root()` at session/new (reliability plan item 2):
+ * it can block (e.g. a SQLite lock); the client must get an error, not a hang.
+ */
+const NEW_SESSION_TIMEOUT_MS = Number(process.env.NEW_SESSION_TIMEOUT_MS ?? 30_000);
 
 interface AgentSession {
   pendingPrompt: AbortController | null;
@@ -56,15 +70,26 @@ export class AcpAgent {
 
     let conversation: Conversation;
     try {
-      conversation = await this.harness.root(this.context, {
-        agent: {
-          // model: { provider: "lmstudio", modelId: "qwen/qwen3.8-27b" },
-          cwd: params.cwd
-        }
-      });
+      // Bounded wait: harness.root() can block (e.g. a SQLite lock). A clean
+      // error at startup beats a client that hangs forever.
+      conversation = await withTimeout(
+        this.harness.root(this.context, {
+          agent: {
+            // Model resolution is plan item 6; until then PAL_MODEL_ID (the
+            // modelId for the lmstudio provider, e.g. "qwen/qwen3.8-27b")
+            // configures the session — with no model, prompts settle instantly
+            // as unanswered (reason: no_model).
+            ...(process.env.PAL_MODEL_ID
+              ? { model: { provider: "lmstudio", modelId: process.env.PAL_MODEL_ID } }
+              : {}),
+            cwd: params.cwd
+          }
+        }),
+        NEW_SESSION_TIMEOUT_MS,
+      );
     } catch (err) {
       log.error("session/new failed", { method: "session/new", sessionId, err: describeError(err) });
-      throw err;
+      throw acp.RequestError.internalError(undefined, describeError(err));
     }
 
     this.sessions.set(sessionId, {
@@ -97,20 +122,43 @@ export class AcpAgent {
 
     if (session.pendingPrompt) {
       log.warn("superseding in-flight prompt", { method: "session/prompt", sessionId: params.sessionId });
-      session.pendingPrompt.abort();
+      try {
+        // A superseding prompt cancels the prior one for real (item 1), so the
+        // new input does not silently queue behind work the client abandoned.
+        await this.cancelPrompt(session);
+      } catch (err) {
+        log.error("superseding cancel failed", { method: "session/prompt", sessionId: params.sessionId, err: describeError(err) });
+      }
     }
     const controller = new AbortController();
     session.pendingPrompt = controller;
+    // Wire the controller into the harness context (item 1): aborting it
+    // cancels this prompt's submission wait instead of being ignored.
+    const promptContext = withAbortSignal(controller.signal, this.context);
 
+    // Wall-clock watchdog (item 2): every prompt succeeds or fails within a
+    // bounded time, whatever the model or harness does.
+    const watchdog = setTimeout(() => {
+      // Stale if this prompt was already superseded: aborting now would
+      // cancel the superseding prompt's controller instead of this one's.
+      if (session.pendingPrompt !== controller) return;
+      log.warn("prompt watchdog expired", { method: "session/prompt", sessionId: params.sessionId, timeoutMs: PROMPT_TIMEOUT_MS });
+      controller.abort();
+      // Aborting the controller only cancels our wait; the harness keeps
+      // generating unless the conversation is torn down too.
+      void this.cancelPrompt(session).catch((err) =>
+        log.error("watchdog cancel failed", { method: "session/prompt", sessionId: params.sessionId, err: describeError(err) }));
+    }, PROMPT_TIMEOUT_MS);
+
+    let cancelled = false;
     try {
-
       const submission = await session.conversation.submit({
         type: "input",
         content: params.prompt.map((cb) => this.toInternalContentBlock(params.sessionId, cb))
-      }, this.context);
+      }, promptContext);
       log.debug("submission admitted", { method: "session/prompt", sessionId: params.sessionId, submission: submission.id });
 
-      const settled = await submission.wait(this.context);
+      const settled = await submission.wait(promptContext);
       log.info("submission settled", {
         method: "session/prompt",
         sessionId: params.sessionId,
@@ -119,8 +167,12 @@ export class AcpAgent {
         status: settled.status,
         ...(settled.status === "unanswered" ? { reason: settled.reason } : {})
       });
-      if (settled.type === "input" && settled.status === "done") {
-        const answer = await session.conversation.commit((tx) => tx.entry(AssistantEntry, settled.answer), this.context);
+      if (controller.signal.aborted) {
+        // Cancelled (client cancel, supersession, or watchdog); the settled
+        // record is moot — report a clean cancellation, not a fake success.
+        cancelled = true;
+      } else if (settled.type === "input" && settled.status === "done") {
+        const answer = await session.conversation.commit((tx) => tx.entry(AssistantEntry, settled.answer), promptContext);
 
         await this.handleModelResponse(params.sessionId, cx, answer?.model?.[0]?.content);
       }
@@ -128,22 +180,24 @@ export class AcpAgent {
       // Check the controller this prompt installed, not session.pendingPrompt:
       // a superseding prompt may have replaced it by now.
       if (controller.signal.aborted) {
-        // Cancelled (client cancel or supersession) — a clean stop, not a failure.
+        // Client cancel, supersession, or watchdog timeout — a clean stop, not a failure.
         log.warn("prompt cancelled", { method: "session/prompt", sessionId: params.sessionId, err: describeError(err) });
+        cancelled = true;
       } else {
+        // Genuine failures stay errors: v1 has no "error" stop reason.
         log.error("prompt failed", { method: "session/prompt", sessionId: params.sessionId, err: describeError(err) });
+        throw acp.RequestError.internalError(undefined, describeError(err));
       }
-
-      throw err;
+    } finally {
+      clearTimeout(watchdog);
+      // Only clear if we're still the pending prompt — a superseding prompt
+      // may have installed its own controller by now.
+      if (session.pendingPrompt === controller) {
+        session.pendingPrompt = null;
+      }
     }
 
-    // Only clear if we're still the pending prompt — a superseding prompt
-    // may have installed its own controller by now.
-    if (session.pendingPrompt === controller) {
-      session.pendingPrompt = null;
-    }
-
-    const response: acp.PromptResponse = { stopReason: "end_turn" };
+    const response: acp.PromptResponse = { stopReason: cancelled ? "cancelled" : "end_turn" };
     log.debug("response sent", {
       method: "session/prompt",
       sessionId: params.sessionId,
@@ -153,7 +207,7 @@ export class AcpAgent {
     return response;
   }
 
-  cancelSession(params: acp.CancelNotification): void {
+  async cancelSession(params: acp.CancelNotification): Promise<void> {
     const session = this.sessions.get(params.sessionId);
     if (!session) {
       log.warn("cancel for unknown session", { method: "session/cancel", sessionId: params.sessionId });
@@ -161,10 +215,27 @@ export class AcpAgent {
     }
     if (session.pendingPrompt) {
       log.info("prompt cancelled", { method: "session/cancel", sessionId: params.sessionId });
-      session.pendingPrompt.abort();
     } else {
       log.debug("cancel (no in-flight prompt)", { method: "session/cancel", sessionId: params.sessionId });
     }
+    try {
+      await this.cancelPrompt(session);
+    } catch (err) {
+      // A cancel notification has no response channel; log, don't propagate.
+      log.error("cancel failed", { method: "session/cancel", sessionId: params.sessionId, err: describeError(err) });
+    }
+  }
+
+  /**
+   * Cancel all in-flight work for a session (reliability plan item 1): signal
+   * the pending prompt's watchdog controller AND tear down the harness-side
+   * work — withdraw queued inputs, mark live tasks, and resolve once the
+   * conversation is idle. Both `session/cancel` and prompt supersession go
+   * through here, so cancellation always takes effect.
+   */
+  private async cancelPrompt(session: AgentSession): Promise<void> {
+    session.pendingPrompt?.abort();
+    await session.conversation.abort(this.context);
   }
 
   private async handleModelResponse(sessionId: string, cx: acp.AgentContext, content: AssistantContent): Promise<void> {
