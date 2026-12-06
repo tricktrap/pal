@@ -1,0 +1,144 @@
+# Unit Testing Plan for P.A.L.
+
+## 1. Current state
+
+- **No test framework and no `test` script** in `package.json`.
+- One hand-rolled test exists: `wait.test.mjs` at the project root (zero-dep,
+  prints PASS/FAIL, exits non-zero on failure). It's good — it just isn't
+  wired into anything.
+- Five ad-hoc smoke scripts at the root (`acp-smoke.mjs`, `acp-levels.mjs`,
+  `acp-prompt.mjs`, `acp-item4-test.mjs`, `acp-step2-test.mjs`,
+  `cleanup-queued.mjs`) that spawn the real agent. These are *integration /
+  smoke* tests, not unit tests.
+- Environment: Node 25, ESM, `tsx`, TypeScript 6 strict mode.
+
+## 2. Framework choice
+
+**Use the built-in Node test runner (`node:test` + `node:assert`), executed
+via `tsx`.** Rationale:
+
+- Zero new runtime dependencies — matches the project's minimal-dependency
+  style (see `log.ts`).
+- `tsx` is already a devDependency and runs TS directly, so tests can import
+  `../src/*.ts` with no build step.
+- Built-in `describe/it/before/after`, timeouts, and parallelism; no config.
+
+Fallback: revisit Vitest only if we later want coverage reports, snapshots,
+or browser-ish mocking conveniences. The test cases below are framework-agnostic.
+
+## 3. Layout & wiring
+
+```
+pal/
+  src/                 # unchanged
+  tests/
+    wait.test.ts
+    log.test.ts
+    lmstudio.test.ts
+    acp-agent.test.ts
+    helpers/fakes.ts   # fake Harness/Conversation/Context
+  scripts/smoke/       # move the root-level *.mjs smoke scripts here
+  package.json
+```
+
+- `package.json` scripts:
+  - `"test": "node --test tests/*.test.ts"` (tsx resolves the TS loader; if
+    Node's native TS stripping is preferred on Node 25, verify and drop tsx here)
+  - `"test:smoke": "node scripts/smoke/acp-smoke.mjs"` etc.
+- Add a `tsconfig.test.json` that extends the root config, sets `rootDir: "."`,
+  `noEmit: true`, and includes `src` + `tests` so `npm run typecheck` covers
+  tests without polluting `dist/`.
+- Unit tests must never touch the network, SQLite, or a live LM Studio. Keep
+  them deterministic; avoid sleeps > ~2 s.
+
+## 4. Test matrix by module
+
+### 4.1 `src/wait.ts` — pure logic (Phase 1)
+Already covered by `wait.test.mjs`. Actions:
+- Port to `node:test` structure (keep all six cases, incl. the child-process
+  "exits promptly despite 60s deadline" probe — that one is valuable).
+- Delete the old root-level file once ported.
+
+### 4.2 `src/log.ts` — pure logic (Phase 1)
+- `describeError`:
+  - single Error → `"Name: message"`;
+  - cause chain (`A <- caused by B <- caused by C`) renders in order;
+  - truncation at 10 entries appends the marker;
+  - non-Error thrown value (string, undefined, object) renders sanely;
+  - Error with empty message falls back to name only.
+- `log.emit` level filtering: use `log.setLevel`; capture stderr by swapping
+  `process.stderr.write` (save/restore in before/after). Assert debug lines are
+  suppressed at `info` threshold and pass at `debug`.
+- Non-serializable field (circular object) must not throw — falls back to the
+  `[log]` plain line.
+- `LOG_LEVEL` env var is read at module load → test that path with a spawned
+  child process (one small probe, like the wait.ts one).
+
+### 4.3 `src/lmstudio.ts` — needs a tiny seam (Phase 2)
+- Refactor: export `mapModel` (or export `fetchModels` and inject a `fetch`
+  impl; Node 25's `fetch` can also just be stubbed via
+  `t.mock.method(globalThis, "fetch")` — prefer the mock, zero API change).
+- Cases:
+  - `fetchModels` filters to `type === "llm"`;
+  - `contextWindow` falls back from `loaded_instances[0]` to
+    `max_context_length` when no instances;
+  - non-OK HTTP status → error mentions the status;
+  - abort (slow response) → error is the "LM Studio request timed out" wrapper
+    with cause attached;
+  - `mapModel` maps capabilities → `input: ["text","image"]` with vision,
+    cost block, `baseUrl` trailing `/v1/`.
+
+### 4.4 `src/acp.ts` — the big one; needs fake harness (Phase 3)
+Build minimal fakes in `tests/helpers/fakes.ts` implementing just the surface
+`AcpAgent` uses (`Harness.root`, `Conversation.submit`, `submission.wait`,
+`Conversation.commit`, `Context`). Cases, in priority order:
+
+- `initialize` returns `protocolVersion` and `loadSession: false`.
+- `prompt` with unknown sessionId → `RequestError.invalidParams`.
+- Happy path: fake submission settles `done` → `stopReason: "end_turn"` and
+  the answer is committed (assert fake `commit` received the AssistantEntry).
+- `unanswered` settlement → throws internal error carrying the reason
+  (reliability item 4: never fake success).
+- Client cancel (`cancelPrompt` / abort) → `stopReason: "cancelled"`.
+- Supersession: second prompt aborts the first controller; the first call
+  resolves `cancelled`, the second resolves normally.
+- Watchdog timeout → `cancelled` (needs `PROMPT_TIMEOUT_MS` injectable; see
+  §5). Use a small value (e.g. 50 ms) via env var in a child process, or the
+  injected option.
+- `newSession`: `harness.root` hanging → bounded error, not a hang
+  (exercises `withTimeout` through the agent).
+
+### 4.5 `src/runtime.ts` / `src/main.ts` — not unit tested (Phase 4)
+- `runtime.ts` is wiring (SQLite, providers) — covered indirectly by the smoke
+  scripts. Skip.
+- `main.ts` does arg parsing at module top level with side effects (exit,
+  logger mutation). Optional small refactor: extract `parseArgs` into a pure
+  exported function and unit-test defaults (`model`, `prompt`, flags) if we ever
+  change CLI semantics. Low priority.
+
+## 5. Small refactors required (seams)
+
+1. Export `mapModel` from `lmstudio.ts` (or rely on global fetch mocking —
+   then no change needed).
+2. Make `PROMPT_TIMEOUT_MS` / `NEW_SESSION_TIMEOUT_MS` overridable per
+   instance (constructor option or exported setter) so watchdog tests don't
+   need a 120 s wait.
+3. Nothing else — `AcpAgent` already takes `Harness`/`Context` via constructor,
+   which is the seam we need.
+
+## 6. Phases & effort
+
+| Phase | Scope | Est. |
+|---|---|---|
+| 1 | `node:test` wiring, `npm test` script, tsconfig.test.json; port `wait.test.mjs`; `log.test.ts`; move smoke scripts to `scripts/smoke/` | ~0.5 day |
+| 2 | `lmstudio.test.ts` with fetch mocking | ~0.5 day |
+| 3 | `acp-agent.test.ts` + fake harness (biggest value: locks in reliability items 1/2/4) | ~1–1.5 days |
+| 4 | Optional `main.ts` arg-parsing extraction; wire `npm test` into any CI; coverage report if desired | ~0.5 day |
+
+## 7. Acceptance criteria
+
+- `npm test` runs all unit tests, exits non-zero on failure, total runtime < 15 s.
+- No unit test requires LM Studio, network, or a live agent; smoke scripts
+  remain the only things that need those.
+- `npm run typecheck` and `npm run lint` pass with tests included.
+- The six existing `wait.test.mjs` assertions still pass in the new home.
