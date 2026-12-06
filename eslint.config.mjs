@@ -24,4 +24,12 @@ export default tseslint.config(
       ],
     },
   },
+  {
+    files: ["tests/**/*.ts"],
+    rules: {
+      // node:test's test()/describe() return promises the runner tracks;
+      // ignoring them is the intended usage (and keeps tests parallel).
+      "@typescript-eslint/no-floating-promises": "off",
+    },
+  },
 );

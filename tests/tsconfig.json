@@ -1,0 +1,12 @@
+{
+  // Typechecks tests/ (+ src) without emitting. Named tsconfig.json so ESLint's
+  // project service picks it up for tests/*.ts automatically. Run via
+  // `npm run typecheck:test`.
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "..",
+    "noEmit": true,
+    "types": ["node"]
+  },
+  "include": ["./**/*.ts", "../src/**/*.ts"]
+}

@@ -55,7 +55,7 @@ const searchHistory = defineTool({
   }
 });
 
-const History = defineExtension({
+const _History = defineExtension({
   name: "history",
   tools: [handoff, searchHistory]
 });

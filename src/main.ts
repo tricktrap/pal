@@ -70,6 +70,7 @@ if (values['acp']) {
     console.log("view entries:", view.value.entries.map((entry) => entry.kind));
     console.log("view tool slot:", live.tools?.[0]?.status, JSON.stringify(live.tools?.[0]?.output));
     let shown = "";
+    // eslint-disable-next-line @typescript-eslint/require-await -- view.start requires a (call) => Promise<void> callback
     view.start(async (call) => {
       if (call.kind !== "value") return;
       const { value } = call;

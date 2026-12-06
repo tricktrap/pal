@@ -41,13 +41,18 @@ pal/
   package.json
 ```
 
-- `package.json` scripts:
-  - `"test": "node --test tests/*.test.ts"` (tsx resolves the TS loader; if
-    Node's native TS stripping is preferred on Node 25, verify and drop tsx here)
-  - `"test:smoke": "node scripts/smoke/acp-smoke.mjs"` etc.
-- Add a `tsconfig.test.json` that extends the root config, sets `rootDir: "."`,
-  `noEmit: true`, and includes `src` + `tests` so `npm run typecheck` covers
-  tests without polluting `dist/`.
+- `package.json` scripts (implemented):
+  - `"test": "node --import tsx --test tests/*.test.ts"` (Node's native TS
+    stripping does not do the nodenext `.js` → `.ts` specifier mapping the
+    source uses, so the tsx loader stays)
+  - `"typecheck:test": "tsc --noEmit -p tests"`, `"test:smoke": "node scripts/smoke/acp-smoke.mjs"`
+- Test typechecking lives in `tests/tsconfig.json` (extends the root config,
+  `noEmit: true`, includes `tests` + `src`). It is named `tsconfig.json` so
+  ESLint's project service picks it up for `tests/*.ts` automatically; the
+  root `tsconfig.json` gained `"include": ["src"]` so the build stays
+  `rootDir: src` and `dist/` unpolluted.
+- `eslint.config.mjs` gained a `tests/**/*.ts` override turning off
+  `no-floating-promises` (node:test promises are runner-tracked).
 - Unit tests must never touch the network, SQLite, or a live LM Studio. Keep
   them deterministic; avoid sleeps > ~2 s.
 
@@ -130,7 +135,7 @@ Build minimal fakes in `tests/helpers/fakes.ts` implementing just the surface
 
 | Phase | Scope | Est. |
 |---|---|---|
-| 1 | `node:test` wiring, `npm test` script, tsconfig.test.json; port `wait.test.mjs`; `log.test.ts`; move smoke scripts to `scripts/smoke/` | ~0.5 day |
+| 1 | ✅ **Done** — `node:test` wiring, `npm test`/`typecheck:test` scripts, tests tsconfig; ported `wait.test.mjs` → `tests/wait.test.ts` (6 cases kept, incl. the child-process exit probe); new `tests/log.test.ts` (11 cases); smoke scripts moved to `scripts/smoke/` (relative imports fixed); 3 pre-existing `src/` lint errors fixed (behavior-preserving) | ~0.5 day |
 | 2 | `lmstudio.test.ts` with fetch mocking | ~0.5 day |
 | 3 | `acp-agent.test.ts` + fake harness (biggest value: locks in reliability items 1/2/4) | ~1–1.5 days |
 | 4 | Optional `main.ts` arg-parsing extraction; wire `npm test` into any CI; coverage report if desired | ~0.5 day |
@@ -142,3 +147,15 @@ Build minimal fakes in `tests/helpers/fakes.ts` implementing just the surface
   remain the only things that need those.
 - `npm run typecheck` and `npm run lint` pass with tests included.
 - The six existing `wait.test.mjs` assertions still pass in the new home.
+
+## 8. Phase 1 implementation notes
+
+- **Phase 1 status: complete.** `npm test` → 17/17 pass, ~3 s. `npm run lint`,
+  `npm run typecheck`, `npm run typecheck:test`, `npm run build` all clean.
+- Behaviors pinned by `tests/log.test.ts` that are arguably quirks (flagged,
+  not changed): `describeError(undefined)` returns `""`; truncated cause
+  chains still append one stringified error after the `...truncated` marker.
+- Pre-existing `src/` lint errors fixed behavior-preservingly: `log.ts`
+  (`no-base-to-string` disable comment), `main.ts` (`require-await` disable
+  comment — `view.start` requires a `Promise<void>` callback), `runtime.ts`
+  (`History` → `_History`).

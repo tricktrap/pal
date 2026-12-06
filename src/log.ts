@@ -37,6 +37,7 @@ export function describeError(err: unknown): string {
     cur = cur.cause;
     if (parts.length >= 10) { parts.push("...(cause chain truncated)"); break; }
   }
+  // eslint-disable-next-line @typescript-eslint/no-base-to-string -- best-effort description of an unknown thrown value
   if (cur !== undefined) parts.push(String(cur));
   return parts.join(" <- caused by ");
 }
