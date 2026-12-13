@@ -2,3 +2,5 @@ node_modules
 dist
 
 agent.sqlite
+agent.sqlite-shm
+agent.sqlite-wal
