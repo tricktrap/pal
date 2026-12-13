@@ -137,7 +137,7 @@ Build minimal fakes in `tests/helpers/fakes.ts` implementing just the surface
 |---|---|---|
 | 1 | ✅ **Done** — `node:test` wiring, `npm test`/`typecheck:test` scripts, tests tsconfig; ported `wait.test.mjs` → `tests/wait.test.ts` (6 cases kept, incl. the child-process exit probe); new `tests/log.test.ts` (11 cases); smoke scripts moved to `scripts/smoke/` (relative imports fixed); 3 pre-existing `src/` lint errors fixed (behavior-preserving) | ~0.5 day |
 | 2 | ✅ **Done** — `tests/lmstudio.test.ts` (10 cases) with per-test `globalThis.fetch` mocking via `t.mock.method`; no `src/` changes needed | ~0.5 day |
-| 3 | `acp-agent.test.ts` + fake harness (biggest value: locks in reliability items 1/2/4) | ~1–1.5 days |
+| 3 | ✅ **Done** — `tests/acp-agent.test.ts` (11 cases) + `tests/helpers/fakes.ts`; `AcpAgent` constructor gained an optional `AcpAgentTimeouts` third arg (defaults unchanged: env-backed consts) | ~1–1.5 days |
 | 4 | Optional `main.ts` arg-parsing extraction; wire `npm test` into any CI; coverage report if desired | ~0.5 day |
 
 ## 7. Acceptance criteria
@@ -177,3 +177,29 @@ Build minimal fakes in `tests/helpers/fakes.ts` implementing just the surface
   `Authorization: bearer bleh` header (the env-var auth is commented out in
   `src/lmstudio.ts`) — deliberately *not* asserted, so wiring up real auth
   won't break tests.
+
+## 10. Phase 3 implementation notes
+
+- **Phase 3 status: complete.** `npm test` → 38/38 pass (17 Phase 1 + 10
+  Phase 2 + 11 ACP), still ~3 s. `lint`, `typecheck`, `typecheck:test`,
+  `build` all clean.
+- **Seam used (plan §5.2):** `AcpAgent`'s constructor takes an optional
+  third arg `AcpAgentTimeouts { promptTimeoutMs?, newSessionTimeoutMs? }`;
+  defaults fall back to the env-backed module consts, so production behavior
+  is unchanged. Tests inject tiny timeouts (50 ms) instead of sleeping.
+- **Fakes** (`tests/helpers/fakes.ts`) implement only the surface the agent
+  touches: `Harness.root`, `Conversation.{id,submit,commit,abort}`,
+  `submission.wait` ("settle" or "abort"-on-signal behavior), and the
+  `AgentContext.notify` channel. Real `BACKGROUND_CONTEXT` from chord is
+  used as the agent's `Context` — the real `withAbortSignal` plumbing works
+  with it, so the "abort" wait behavior observes a genuine abort signal.
+- **Pinned actual behavior:** `newSession` converts *every* `harness.root`
+  failure — including the watchdog's `WaitTimeoutError` — into a JSON-RPC
+  internal error (code -32603) whose message embeds the original error text.
+- Covered: initialize shape; newSession id format + bounded hang; unknown
+  session → invalidParams (-32602); happy path (commit + streamed chunk);
+  unanswered → internal error with `{reason}` data (never a fake end_turn);
+  client cancel → `cancelled`; supersession (first cancelled, second
+  completes); watchdog expiry → `cancelled`; unknown-session cancel is a
+  no-op. Logging silenced per-file via a module-level `process.stderr.write`
+  patch.

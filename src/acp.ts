@@ -22,6 +22,13 @@ const PROMPT_TIMEOUT_MS = Number(process.env.PROMPT_TIMEOUT_MS ?? 120_000);
  */
 const NEW_SESSION_TIMEOUT_MS = Number(process.env.NEW_SESSION_TIMEOUT_MS ?? 30_000);
 
+/** Per-instance overrides for the watchdog deadlines; defaults are the
+ * env-backed module constants above. Used by unit tests for determinism. */
+export interface AcpAgentTimeouts {
+  promptTimeoutMs?: number;
+  newSessionTimeoutMs?: number;
+}
+
 interface AgentSession {
   pendingPrompt: AbortController | null;
   conversation: Conversation;
@@ -38,11 +45,15 @@ export class AcpAgent {
   private sessions: Map<string, AgentSession>;
   private harness: Harness;
   private context: Context;
+  private promptTimeoutMs: number;
+  private newSessionTimeoutMs: number;
 
-  constructor(harness: Harness, context = BACKGROUND_CONTEXT) {
+  constructor(harness: Harness, context = BACKGROUND_CONTEXT, timeouts: AcpAgentTimeouts = {}) {
     this.sessions = new Map();
     this.harness = harness;
     this.context = context;
+    this.promptTimeoutMs = timeouts.promptTimeoutMs ?? PROMPT_TIMEOUT_MS;
+    this.newSessionTimeoutMs = timeouts.newSessionTimeoutMs ?? NEW_SESSION_TIMEOUT_MS;
   }
 
   initialize(_params: acp.InitializeRequest): acp.InitializeResponse {
@@ -85,7 +96,7 @@ export class AcpAgent {
             cwd: params.cwd
           }
         }),
-        NEW_SESSION_TIMEOUT_MS,
+        this.newSessionTimeoutMs,
       );
     } catch (err) {
       log.error("session/new failed", { method: "session/new", sessionId, err: describeError(err) });
@@ -142,13 +153,13 @@ export class AcpAgent {
       // Stale if this prompt was already superseded: aborting now would
       // cancel the superseding prompt's controller instead of this one's.
       if (session.pendingPrompt !== controller) return;
-      log.warn("prompt watchdog expired", { method: "session/prompt", sessionId: params.sessionId, timeoutMs: PROMPT_TIMEOUT_MS });
+      log.warn("prompt watchdog expired", { method: "session/prompt", sessionId: params.sessionId, timeoutMs: this.promptTimeoutMs });
       controller.abort();
       // Aborting the controller only cancels our wait; the harness keeps
       // generating unless the conversation is torn down too.
       void this.cancelPrompt(session).catch((err) =>
         log.error("watchdog cancel failed", { method: "session/prompt", sessionId: params.sessionId, err: describeError(err) }));
-    }, PROMPT_TIMEOUT_MS);
+    }, this.promptTimeoutMs);
 
     let cancelled = false;
     let unansweredReason: string | undefined;
