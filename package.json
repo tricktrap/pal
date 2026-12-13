@@ -18,7 +18,8 @@
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "build": "tsc",
-    "start": "node dist/main.js"
+    "start": "node dist/main.js",
+    "acp:conformance": "uvx --from git+https://github.com/agentclientprotocol/acp-tck@v0.5.0 acp-tck --protocol-version 1 --report-json conformance-report.json -- node ./dist/main.js --acp"
   },
   "keywords": [],
   "author": "",
