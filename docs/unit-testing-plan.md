@@ -136,7 +136,7 @@ Build minimal fakes in `tests/helpers/fakes.ts` implementing just the surface
 | Phase | Scope | Est. |
 |---|---|---|
 | 1 | ✅ **Done** — `node:test` wiring, `npm test`/`typecheck:test` scripts, tests tsconfig; ported `wait.test.mjs` → `tests/wait.test.ts` (6 cases kept, incl. the child-process exit probe); new `tests/log.test.ts` (11 cases); smoke scripts moved to `scripts/smoke/` (relative imports fixed); 3 pre-existing `src/` lint errors fixed (behavior-preserving) | ~0.5 day |
-| 2 | `lmstudio.test.ts` with fetch mocking | ~0.5 day |
+| 2 | ✅ **Done** — `tests/lmstudio.test.ts` (10 cases) with per-test `globalThis.fetch` mocking via `t.mock.method`; no `src/` changes needed | ~0.5 day |
 | 3 | `acp-agent.test.ts` + fake harness (biggest value: locks in reliability items 1/2/4) | ~1–1.5 days |
 | 4 | Optional `main.ts` arg-parsing extraction; wire `npm test` into any CI; coverage report if desired | ~0.5 day |
 
@@ -159,3 +159,21 @@ Build minimal fakes in `tests/helpers/fakes.ts` implementing just the surface
   (`no-base-to-string` disable comment), `main.ts` (`require-await` disable
   comment — `view.start` requires a `Promise<void>` callback), `runtime.ts`
   (`History` → `_History`).
+
+## 9. Phase 2 implementation notes
+
+- **Phase 2 status: complete.** `npm test` → 27/27 pass (17 Phase 1 + 10 new),
+  still ~3 s. `lint`, `typecheck`, `typecheck:test`, `build` all clean.
+- **No seam was needed** (plan §5.1): everything in `lmstudio.ts` is exercised
+  through the exported `getLMStudioModels()` with `t.mock.method(globalThis,
+  "fetch")`, auto-restored per test. `mapModel`/`fetchModels` stay private.
+- The 5 s abort deadline is tested without waiting: `t.mock.timers.enable`
+  + `tick(5_000)` against a signal-aware fetch mock; asserts the
+  `"LM Studio request timed out"` wrapper with the `AbortError` cause attached.
+- Real `Response` objects are used for fixtures (avoids fake-Response typing
+  friction between tsc and ESLint); expected-error tests keep `log.error`
+  output out of the report via an async stderr silencer.
+- Pinned current behavior: `getLMStudioModels()` hardcodes an
+  `Authorization: bearer bleh` header (the env-var auth is commented out in
+  `src/lmstudio.ts`) — deliberately *not* asserted, so wiring up real auth
+  won't break tests.
