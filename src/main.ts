@@ -6,6 +6,7 @@ import { InMemoryTelemetryContext } from "@earendil-works/pi-telemetry";
 import { renderTrace } from "@earendil-works/pi-telemetry/render";
 
 import { initializeHarness } from "./runtime.js";
+import { DEFAULT_MODEL_ID } from "./model.js";
 import { parseArgs } from 'node:util';
 import { attachAcpAgent } from "./acp.js";
 import { describeError, log } from "./log.js";
@@ -16,7 +17,7 @@ const { values } = parseArgs({
     prompt: { type: 'string', short: 'p', default: 'Determine the language this project is written in' },
     verbose: { type: 'boolean', short: 'v', default: false },
     acp: { type: 'boolean', short: 'a', default: false },
-    model: { type: 'string', short: 'm', default: 'qwen/qwen4-35b-a3b' },
+    model: { type: 'string', short: 'm', default: DEFAULT_MODEL_ID },
   }, allowPositionals: true
 });
 

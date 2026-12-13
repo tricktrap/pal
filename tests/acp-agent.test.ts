@@ -1,14 +1,16 @@
 // Unit tests for the ACP agent (src/acp.ts) — the reliability contract:
-// client cancel is honoured, waits are bounded, and an unanswered settlement
-// never fakes success. Harness-side work is faked (tests/helpers/fakes.ts);
-// no SQLite, no model, no network.
+// client cancel is honoured, waits are bounded, sessions always carry a
+// model, and an unanswered settlement never fakes success (it reports the
+// schema-defined "refusal" stop reason). Harness-side work is faked
+// (tests/helpers/fakes.ts); no SQLite, no model, no network.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import * as acp from "@agentclientprotocol/sdk";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import { AcpAgent, type AcpAgentTimeouts } from "../src/acp.js";
-import { makeFakeBackend } from "./helpers/fakes.js";
+import { DEFAULT_MODEL_ID } from "../src/model.js";
+import { makeFakeBackend, type FakeBackend } from "./helpers/fakes.js";
 
 // Keep the agent's structured log output out of the test report. This test
 // file never asserts on logging, so silence it for the whole process.
@@ -37,6 +39,14 @@ function tick(): Promise<void> {
 
 function promptRequest(sessionId: string, text = "hello from client"): acp.PromptRequest {
   return { sessionId, prompt: [{ type: "text", text }] };
+}
+
+/** The model the agent handed to harness.root() on the first session/new. */
+function sessionModel(backend: FakeBackend): { provider?: string; modelId?: string } | undefined {
+  const options = backend.rootCalls[0]?.options as
+    | { agent?: { model?: { provider?: string; modelId?: string } } }
+    | undefined;
+  return options?.agent?.model;
 }
 
 describe("AcpAgent", () => {
@@ -111,15 +121,45 @@ describe("AcpAgent", () => {
     assert.equal(updates[0]?.sessionUpdate, "agent_message_chunk");
   });
 
-  test("an unanswered settlement surfaces as an internal error, not a fake end_turn", async () => {
+  test("an unanswered settlement resolves as a refusal stop, not an error", async () => {
     const { agent, backend, cx } = setup();
     backend.settledRecord = { id: "s1", type: "input", status: "unanswered", reason: "no_model" };
     const sessionId = (await agent.newSession({ cwd: "C:/tmp" } as acp.NewSessionRequest)).sessionId;
-    const err = await capture(agent.prompt(promptRequest(sessionId), cx));
-    assert.ok(err instanceof acp.RequestError);
-    assert.equal(err.code, -32603);
-    assert.match(err.message, /Prompt settled unanswered: no_model/);
-    assert.deepEqual(err.data, { reason: "no_model" });
+    // Conformance (ACP-PROMPT-001/003): a valid prompt must resolve with a
+    // successful result carrying a defined stopReason — "refusal", never a
+    // JSON-RPC error and never a fake "end_turn".
+    const res = await agent.prompt(promptRequest(sessionId), cx);
+    assert.equal(res.stopReason, "refusal");
+    // Nothing is committed and nothing is streamed for an unanswered turn.
+    assert.equal(backend.committed.length, 0);
+    assert.equal(backend.notifications.length, 0);
+  });
+
+  test("newSession configures the session model from PAL_MODEL_ID", async () => {
+    const saved = process.env.PAL_MODEL_ID;
+    process.env.PAL_MODEL_ID = "test/model-from-env";
+    try {
+      const { agent, backend } = setup();
+      await agent.newSession({ cwd: "C:/tmp" } as acp.NewSessionRequest);
+      assert.deepEqual(sessionModel(backend), { provider: "lmstudio", modelId: "test/model-from-env" });
+    } finally {
+      if (saved === undefined) delete process.env.PAL_MODEL_ID;
+      else process.env.PAL_MODEL_ID = saved;
+    }
+  });
+
+  test("newSession falls back to the shared default model when PAL_MODEL_ID is unset", async () => {
+    const saved = process.env.PAL_MODEL_ID;
+    delete process.env.PAL_MODEL_ID;
+    try {
+      const { agent, backend } = setup();
+      await agent.newSession({ cwd: "C:/tmp" } as acp.NewSessionRequest);
+      // The TCK launches the agent with no env; sessions must still carry a
+      // model or every prompt settles unanswered (ACP-PROMPT-001/003).
+      assert.deepEqual(sessionModel(backend), { provider: "lmstudio", modelId: DEFAULT_MODEL_ID });
+    } finally {
+      if (saved !== undefined) process.env.PAL_MODEL_ID = saved;
+    }
   });
 
   test("client cancel aborts the in-flight prompt and reports cancelled", async () => {

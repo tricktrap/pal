@@ -7,6 +7,7 @@ import { AssistantEntry } from "@earendil-works/pi-durable";
 
 import { Readable, Writable } from "node:stream";
 import { describeError, log } from "./log.js";
+import { resolveModelId } from "./model.js";
 import { withTimeout } from "./wait.js";
 
 /**
@@ -79,6 +80,12 @@ export class AcpAgent {
       .map((b) => b.toString(16).padStart(2, "0"))
       .join("");
 
+    // Every session carries a model: PAL_MODEL_ID overrides, the shared
+    // default otherwise (conformance plan, ACP-PROMPT-001/003 — a model-less
+    // session settles every prompt instantly as unanswered, and the TCK
+    // requires a successful prompt result).
+    const modelId = resolveModelId();
+
     let conversation: Conversation;
     try {
       // Bounded wait: harness.root() can block (e.g. a SQLite lock). A clean
@@ -86,20 +93,14 @@ export class AcpAgent {
       conversation = await withTimeout(
         this.harness.root(this.context, {
           agent: {
-            // Model resolution is plan item 6; until then PAL_MODEL_ID (the
-            // modelId for the lmstudio provider, e.g. "qwen/qwen3.8-27b")
-            // configures the session — with no model, prompts settle instantly
-            // as unanswered (reason: no_model).
-            ...(process.env.PAL_MODEL_ID
-              ? { model: { provider: "lmstudio", modelId: process.env.PAL_MODEL_ID } }
-              : {}),
+            model: { provider: "lmstudio", modelId },
             cwd: params.cwd
           }
         }),
         this.newSessionTimeoutMs,
       );
     } catch (err) {
-      log.error("session/new failed", { method: "session/new", sessionId, err: describeError(err) });
+      log.error("session/new failed", { method: "session/new", sessionId, modelId, err: describeError(err) });
       throw acp.RequestError.internalError(undefined, describeError(err));
     }
 
@@ -107,7 +108,7 @@ export class AcpAgent {
       pendingPrompt: null,
       conversation
     });
-    log.info("session created", { method: "session/new", sessionId, conversation: conversation.id });
+    log.info("session created", { method: "session/new", sessionId, conversation: conversation.id, modelId });
 
     const response: acp.NewSessionResponse = { sessionId };
     log.debug("response sent", { method: "session/new", sessionId, bytes: JSON.stringify(response).length });
@@ -214,13 +215,19 @@ export class AcpAgent {
     }
 
     if (unansweredReason !== undefined) {
-      // v1 has no "error" stop reason, so an unanswered settlement is a JSON-RPC
-      // error rather than a silent, empty end_turn.
       log.error("prompt unanswered", { method: "session/prompt", sessionId: params.sessionId, reason: unansweredReason });
-      throw acp.RequestError.internalError({ reason: unansweredReason }, `Prompt settled unanswered: ${unansweredReason}`);
     }
 
-    const response: acp.PromptResponse = { stopReason: cancelled ? "cancelled" : "end_turn" };
+    // An answered turn ends the turn; a settled-but-unanswered one (e.g. no
+    // model configured) reports the schema-defined "refusal" stop reason —
+    // honest, successful, and protocol-valid, where a JSON-RPC error would
+    // fail every prompt requirement (conformance plan, ACP-PROMPT-001/003).
+    // A cancelled turn stays "cancelled"; we never fake an "end_turn".
+    const response: acp.PromptResponse = cancelled
+      ? { stopReason: "cancelled" }
+      : unansweredReason !== undefined
+        ? { stopReason: "refusal" }
+        : { stopReason: "end_turn" };
     log.debug("response sent", {
       method: "session/prompt",
       sessionId: params.sessionId,
